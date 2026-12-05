@@ -53,7 +53,7 @@ By default, it connects over **HTTPS on port 443** and exports to
 | `--dest PATH` | Destination folder (default: `/Users/votre-nom/Downloads/SynoPhoto`) |
 | `--album PATTERN` | Export only albums whose name contains the pattern (repeatable) |
 | `--dry-run` | Simulation: lists albums, counts files, downloads nothing |
-| `--with-unfiled` | Also export photos **outside albums** (folder `_Hors albums` / "unfiled") |
+| `--with-unfiled` | Also export photos **outside albums** (folder `_Unfiled` / "unfiled") |
 | `--with-shared-space` | Also export the **shared space** (team folders) with its tree structure |
 | `--dedup` | Download each photo **only once** (see below) |
 | `--overwrite` | Download again even if the file already exists locally |
@@ -80,21 +80,21 @@ SynoPhoto/
 │   └── IMG_1235.jpg
 ├── Family/                     <- a file present in several albums
 │   └── IMG_1234.jpg            <- is duplicated into each album (without --dedup)
-├── _Hors albums/               <- photos without any album (--with-unfiled)
-└── _Espace partagé/            <- team folders, tree structure preserved
+├── _Unfiled/               <- photos without any album (--with-unfiled)
+└── _Shared space/            <- team folders, tree structure preserved
     └── Common folder/          <- (--with-shared-space)
 ```
 
-The internal folders `_Hors albums` ("Unfiled") and `_Espace partagé` ("Shared space")
-keep their French names so their purpose is unambiguous; you can rename them freely
-before importing elsewhere.
+The internal folders `_Unfiled` and `_Shared space` (prefixed with `_` so they sort
+first) are created by the script itself; you can rename them freely before importing
+elsewhere.
 
 ## Deduplication (`--dedup`)
 
 Without `--dedup`, a photo present in several places is copied everywhere (maximum
 fidelity). With `--dedup`, each photo is downloaded only once, following this priority:
 
-**albums** → **`_Hors albums`** → **`_Espace partagé`**
+**albums** → **`_Unfiled`** → **`_Shared space`**
 
 This is the recommended option before importing into Nextcloud to avoid duplicates.
 
@@ -118,7 +118,7 @@ This is the recommended option before importing into Nextcloud to avoid duplicat
 - **Password-protected** shared albums are not supported.
 - Photos in **several albums**: duplicated without `--dedup`, exported only once
   (into the first album) with `--dedup`.
-- With `--dedup`, the `_Espace partagé` tree can have "holes" (files already exported
+- With `--dedup`, the `_Shared space` tree can have "holes" (files already exported
   through an album).
 - The "first album wins" order of `--dedup` depends on the order returned by the NAS.
 

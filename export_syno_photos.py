@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
-"""Export des albums Synology Photos vers des dossiers locaux.
+"""Export Synology Photos albums to local folders.
 
-- Un dossier par album (ex. SynoPhoto/Vacances Corse/IMG_1234.jpg).
-- Un même fichier présent dans plusieurs albums est dupliqué dans chaque album
-  (c'est ce qui préserve la notion d'album pour l'import Nextcloud).
-- --dry-run : liste les albums et compte les fichiers, sans rien télécharger.
-- Reprise possible : les fichiers déjà présents (non vides) sont ignorés,
-  sauf si --overwrite.
+- One folder per album (e.g. SynoPhoto/Holidays Corsica/IMG_1234.jpg).
+- A file present in several albums is duplicated into each album
+  (this is what preserves the album notion for a Nextcloud import).
+- --dry-run: lists albums and counts files without downloading anything.
+- Resumable: files already present (non-empty) are skipped,
+  unless --overwrite is given.
 
-Structure de sortie : DEST/<Nom de l'album>/<fichiers originaux>
-Prête à être copiée dans Nextcloud (les sous-dossiers correspondent aux albums).
+Output layout: DEST/<Album name>/<original files>
+Ready to be copied into Nextcloud (each subfolder maps to an album).
 
-Limitations connues :
-- Les albums protégés par mot de passe (partagés) ne sont pas gérés.
-- Par défaut, seuls les albums sont exportés ; ajoutez --with-unfiled pour
-  récupérer aussi les photos hors albums (dossier « _Hors albums », sans
-  doublons avec les albums) et --with-shared-space pour l'espace partagé
-  (« _Espace partagé », arborescence des dossiers conservée). Utilisez
-  --dedup pour qu'une photo ne soit téléchargée qu'une seule fois
-  (priorité : albums > _Hors albums > _Espace partagé).
+Known limitations:
+- Password-protected (shared) albums are not supported.
+- By default only albums are exported; add --with-unfiled to also fetch
+  photos outside albums (folder "_Unfiled", without duplicates with
+  albums) and --with-shared-space for the shared space ("_Shared space",
+  folder tree preserved). Use --dedup so that each photo is downloaded
+  only once (priority: albums > _Unfiled > _Shared space).
 
-Exemples :
+Examples:
     python3 export_syno_photos.py --dry-run
     python3 export_syno_photos.py
     python3 export_syno_photos.py --http --port 5000
@@ -43,15 +42,15 @@ SESSION = "Foto"
 PAGE_SIZE = 500
 
 AUTH_ERROR_CODES = {
-    400: "Compte inexistant ou mot de passe incorrect",
-    401: "Compte désactivé",
-    402: "Permission refusée (vérifiez les droits du compte)",
-    403: "Code 2FA (OTP) requis",
-    404: "Code 2FA (OTP) refusé",
-    405: "Trop de tentatives, compte temporairement bloqué",
-    406: "Mot de passe expiré",
-    407: "Mot de passe expiré, changement requis",
-    409: "Compte temporairement bloqué, réessayez plus tard",
+    400: "No such account or incorrect password",
+    401: "Account disabled",
+    402: "Permission denied (check the account's privileges)",
+    403: "2FA (OTP) code required",
+    404: "2FA (OTP) code rejected",
+    405: "Too many attempts, account temporarily locked",
+    406: "Password expired",
+    407: "Password expired, change required",
+    409: "Account temporarily locked, try again later",
 }
 
 
@@ -60,7 +59,7 @@ class SynoError(RuntimeError):
 
 
 class SynoClient:
-    """Client minimal pour l'API Synology Photos (DSM 7, via entry.cgi)."""
+    """Minimal client for the Synology Photos API (DSM 7, via entry.cgi)."""
 
     def __init__(self, host, port=443, https=True, insecure=False):
         scheme = "https" if https else "http"
@@ -87,11 +86,11 @@ class SynoClient:
             with urllib.request.urlopen(req, context=self.ssl_ctx, timeout=timeout) as resp:
                 return resp.read(), dict(resp.headers)
         except urllib.error.HTTPError as e:
-            raise SynoError(f"Erreur HTTP {e.code} sur {url}") from e
+            raise SynoError(f"HTTP error {e.code} on {url}") from e
         except urllib.error.URLError as e:
             raise SynoError(
-                f"Connexion impossible à {self.base} ({e.reason}). "
-                "Vérifiez l'hôte, le port, et essayez --http ou --insecure si besoin."
+                f"Cannot connect to {self.base} ({e.reason}). "
+                "Check the host and port, and try --http or --insecure if needed."
             ) from e
 
     def _call(self, api, method, version, extra=None, timeout=120):
@@ -106,16 +105,16 @@ class SynoClient:
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError as e:
-            raise SynoError(f"Réponse non-JSON de l'API {api}.{method}") from e
+            raise SynoError(f"Non-JSON response from API {api}.{method}") from e
         if not payload.get("success"):
             err = payload.get("error", {})
             raise SynoError(
-                f"Erreur API {api}.{method} "
+                f"API error {api}.{method} "
                 f"(code {err.get('code')}): {err.get('message', '')}".strip()
             )
         return payload.get("data") or {}
 
-    # --- Authentification -------------------------------------------------
+    # --- Authentication ---------------------------------------------------
 
     def login(self, account, password):
         extra = {
@@ -135,15 +134,15 @@ class SynoClient:
                 m = re.search(r"code (\d+)", str(e))
                 code = int(m.group(1)) if m else None
                 if code in (403, 404):
-                    otp = input("Code 2FA (OTP) : ").strip()
+                    otp = input("2FA (OTP) code: ").strip()
                     continue
                 raise
             self.sid = data.get("sid")
             self.token = data.get("synotoken")
             if not self.sid:
-                raise SynoError("Login réussi mais aucun SID reçu.")
+                raise SynoError("Login succeeded but no SID was returned.")
             return
-        raise SynoError("Authentification échouée après 3 tentatives.")
+        raise SynoError("Authentication failed after 3 attempts.")
 
     def logout(self):
         if not self.sid:
@@ -155,7 +154,7 @@ class SynoClient:
         finally:
             self.sid = None
 
-    # --- Albums et fichiers -------------------------------------------------
+    # --- Albums and items ---------------------------------------------------
 
     def _paged(self, api, version, extra):
         offset = 0
@@ -173,7 +172,7 @@ class SynoClient:
                 return
 
     def list_albums(self):
-        """Albums personnels + albums partagés (si l'API le permet)."""
+        """Personal albums + shared albums (when the API allows it)."""
         albums = list(self._paged("SYNO.Foto.Browse.Album", 1, {}))
         try:
             shared = list(self._paged("SYNO.Foto.Browse.SharedAlbum", 1, {}))
@@ -197,23 +196,23 @@ class SynoClient:
         )
 
     def list_all_items(self):
-        """Tous les éléments de l'espace personnel (timeline), albums inclus."""
+        """All items of the personal space (timeline), albums included."""
         return list(self._paged("SYNO.Foto.Browse.Item", 1, {}))
 
     def list_shared_folders(self, parent_id=0):
-        """Sous-dossiers de l'espace partagé (Team Space)."""
+        """Subfolders of the shared space (Team Space)."""
         return list(
             self._paged_versioned("SYNO.Foto.Browse.Folder", [1, 2, 3], {"folder_id": parent_id})
         )
 
     def list_folder_items(self, folder_id):
-        """Éléments d'un dossier de l'espace partagé."""
+        """Items of a shared-space folder."""
         return list(
             self._paged("SYNO.Foto.Browse.Item", 1, {"folder_id": folder_id})
         )
 
     def _call_versioned(self, api, method, versions, extra):
-        """Appelle une API en essayant plusieurs versions (102/103/104 = API/méthode/version inconnue)."""
+        """Calls an API trying several versions (102/103/104 = unknown API/method/version)."""
         last = None
         for v in versions:
             try:
@@ -241,7 +240,7 @@ class SynoClient:
             if not items or (total is not None and offset >= total):
                 return
 
-    # --- Téléchargement ------------------------------------------------------
+    # --- Download ------------------------------------------------------------
 
     def download_item(self, item_id, item_type):
         params = {"id": item_id, "size": "original"}
@@ -252,7 +251,7 @@ class SynoClient:
                 timeout=600,
             )
         except SynoError:
-            # Certaines versions exigent v2 + download_type
+            # Some DSM versions require v2 + download_type
             return self._request(
                 {
                     "api": "SYNO.Foto.Download",
@@ -281,11 +280,11 @@ def parse_content_disposition(headers, fallback):
 def sanitize(name):
     name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name or "").strip().rstrip(".")
     name = re.sub(r"\s+", " ", name)
-    return name or "Sans nom"
+    return name or "Unnamed"
 
 
 def unique_path(folder, filename, used):
-    """Chemin unique dans `folder`, en suffixant si nécessaire."""
+    """Unique path inside `folder`, suffixing if needed."""
     base = folder / filename
     candidate = base
     n = 2
@@ -298,7 +297,7 @@ def unique_path(folder, filename, used):
 
 
 def allocate_dir(dest, rel, used):
-    """Réserve le dossier `dest/rel`, en suffixant en cas de collision."""
+    """Reserve the folder `dest/rel`, suffixing on collision."""
     d = dest / rel
     if d in used:
         n = 2
@@ -310,10 +309,10 @@ def allocate_dir(dest, rel, used):
 
 
 def walk_shared_space(client):
-    """Parcourt récursivement l'espace partagé.
+    """Recursively walk the shared space.
 
-    Retourne une liste de (chemin_relatif, éléments) ; le chemin est vide pour
-    les fichiers situés à la racine de l'espace partagé.
+    Returns a list of (relative_path, items); the path is empty for files
+    located at the root of the shared space.
     """
     units = []
 
@@ -321,7 +320,7 @@ def walk_shared_space(client):
         try:
             subfolders = client.list_shared_folders(folder_id)
         except SynoError as e:
-            print(f"  Attention, dossier {prefix or 'racine'} illisible : {e}", file=sys.stderr)
+            print(f"  Warning, folder {prefix or 'root'} unreadable: {e}", file=sys.stderr)
             return
         for f in subfolders:
             name = sanitize(f.get("name") or f"folder-{f['id']}")
@@ -329,7 +328,7 @@ def walk_shared_space(client):
             try:
                 items = client.list_folder_items(f["id"])
             except SynoError as e:
-                print(f"  Attention, éléments de « {path} » illisibles : {e}", file=sys.stderr)
+                print(f"  Warning, items of '{path}' unreadable: {e}", file=sys.stderr)
                 items = []
             units.append((path, items))
             walk(f["id"], path)
@@ -337,9 +336,9 @@ def walk_shared_space(client):
     try:
         root_items = client.list_folder_items(0)
     except SynoError as e:
-        # folder_id=0 (racine) n'est pas toujours accepté par Item.list :
-        # pas bloquant tant que les sous-dossiers sont lisibles.
-        print("  (aucun fichier listé à la racine de l'espace partagé)", file=sys.stderr)
+        # folder_id=0 (root) is not always accepted by Item.list:
+        # not blocking as long as subfolders are readable.
+        print("  (no files listed at the root of the shared space)", file=sys.stderr)
         root_items = []
     if root_items:
         units.append(("", root_items))
@@ -349,37 +348,36 @@ def walk_shared_space(client):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Exporte les albums Synology Photos vers des dossiers locaux."
+        description="Export Synology Photos albums to local folders."
     )
-    ap.add_argument("--host", default=DEFAULT_HOST, help=f"NAS (défaut : {DEFAULT_HOST})")
-    ap.add_argument("--port", type=int, default=None, help="Port (défaut : 443 en HTTPS, 5000 en HTTP)")
-    ap.add_argument("--http", action="store_true", help="Utiliser HTTP au lieu de HTTPS")
-    ap.add_argument("--insecure", action="store_true", help="Ignorer le certificat TLS (self-signed)")
-    ap.add_argument("--dest", default=DEFAULT_DEST, help=f"Dossier de destination (défaut : {DEFAULT_DEST})")
-    ap.add_argument("--album", action="append", default=None, metavar="MOTIF",
-                    help="Exporter seulement les albums dont le nom contient ce motif (répétable)")
+    ap.add_argument("--host", default=DEFAULT_HOST, help=f"NAS (default: {DEFAULT_HOST})")
+    ap.add_argument("--port", type=int, default=None, help="Port (default: 443 for HTTPS, 5000 for HTTP)")
+    ap.add_argument("--http", action="store_true", help="Use HTTP instead of HTTPS")
+    ap.add_argument("--insecure", action="store_true", help="Ignore the TLS certificate (self-signed)")
+    ap.add_argument("--dest", default=DEFAULT_DEST, help=f"Destination folder (default: {DEFAULT_DEST})")
+    ap.add_argument("--album", action="append", default=None, metavar="PATTERN",
+                    help="Export only albums whose name contains this pattern (repeatable)")
     ap.add_argument("--with-unfiled", action="store_true",
-                    help="Exporter aussi les photos hors albums, dans le dossier « _Hors albums » "
-                         "(sans doublons avec les albums)")
+                    help="Also export photos outside albums, into the \"_Unfiled\" folder "
+                         "(no duplicates with albums)")
     ap.add_argument("--with-shared-space", action="store_true",
-                    help="Exporter aussi l'espace partagé (dossiers d'équipe), arborescence comprise, "
-                         "dans le dossier « _Espace partagé »")
+                    help="Also export the shared space (team folders), tree structure included, "
+                         "into the \"_Shared space\" folder")
     ap.add_argument("--dedup", action="store_true",
-                    help="Ne télécharger chaque photo qu'une seule fois : priorité aux albums, "
-                         "puis « _Hors albums », puis « _Espace partagé » ; les occurrences "
-                         "suivantes sont ignorées")
-    ap.add_argument("--dry-run", action="store_true", help="Simulation : rien n'est téléchargé ni créé")
-    ap.add_argument("--overwrite", action="store_true", help="Retélécharger même si le fichier existe déjà")
+                    help="Download each photo only once: albums first, then \"_Unfiled\", "
+                         "then \"_Shared space\"; later occurrences are skipped")
+    ap.add_argument("--dry-run", action="store_true", help="Simulation: nothing is downloaded or created")
+    ap.add_argument("--overwrite", action="store_true", help="Download again even if the file already exists")
     args = ap.parse_args()
 
     https = not args.http
     port = args.port or (5000 if args.http else 443)
     if https and port == 443 and args.insecure:
-        pass  # certificat self-signed courant sur Synology
+        pass  # self-signed certificate is common on Synology
 
-    print(f"NAS : {args.host}:{port} ({'HTTPS' if https else 'HTTP'})")
-    account = input("Utilisateur : ").strip() or sys.exit("Utilisateur requis.")
-    password = getpass.getpass("Mot de passe : ")
+    print(f"NAS: {args.host}:{port} ({'HTTPS' if https else 'HTTP'})")
+    account = input("Username: ").strip() or sys.exit("Username is required.")
+    password = getpass.getpass("Password: ")
 
     client = SynoClient(args.host, port=port, https=https, insecure=args.insecure)
     try:
@@ -390,26 +388,26 @@ def main():
             if f"code {code}" in msg:
                 msg = label
                 break
-        sys.exit(f"Connexion refusée : {msg}")
+        sys.exit(f"Login refused: {msg}")
 
     dest = Path(args.dest).expanduser()
     filters = [f.lower() for f in args.album] if args.album else None
 
     try:
-        print("Récupération des albums…")
+        print("Fetching albums…")
         albums = client.list_albums()
         if not albums:
-            sys.exit("Aucun album trouvé pour ce compte.")
+            sys.exit("No album found for this account.")
         if filters:
             albums = [a for a in albums if any(f in (a.get("name") or "") for f in filters)]
             if not albums:
-                sys.exit(f"Aucun album ne correspond aux motifs {filters}.")
+                sys.exit(f"No album matches the patterns {filters}.")
 
         items_by_album = {}
         for album in albums:
             items_by_album[album["id"]] = client.list_items(album["id"])
 
-        # Unités d'export : (chemin relatif, liste d'éléments)
+        # Export units: (relative path, list of items)
         units = [
             (Path(sanitize(a.get("name") or f"album-{a['id']}")), items_by_album[a["id"]])
             for a in albums
@@ -418,20 +416,20 @@ def main():
             in_albums = {it["id"] for its in items_by_album.values() for it in its}
             timeline = client.list_all_items()
             unfiled = [it for it in timeline if it.get("id") not in in_albums]
-            units.append((Path("_Hors albums"), unfiled))
+            units.append((Path("_Unfiled"), unfiled))
         if args.with_shared_space:
-            print("Exploration de l'espace partagé…")
+            print("Walking the shared space…")
             n_before = len(units)
             for path, items in walk_shared_space(client):
-                rel = Path("_Espace partagé") / path if path else Path("_Espace partagé")
+                rel = Path("_Shared space") / path if path else Path("_Shared space")
                 units.append((rel, items))
             if len(units) == n_before:
-                print("  Espace partagé : rien d'accessible (espace vide, ou droits du compte insuffisants)",
+                print("  Shared space: nothing accessible (empty space, or insufficient account privileges)",
                       file=sys.stderr)
 
         total_files = sum(len(items) for _, items in units)
         mode = "SIMULATION (--dry-run)" if args.dry_run else "EXPORT"
-        print(f"\n=== {mode} : {len(units)} dossier(s), {total_files} fichier(s) ===\n")
+        print(f"\n=== {mode}: {len(units)} folder(s), {total_files} file(s) ===\n")
 
         used_album_dirs = set()
         done = skipped = failed = dupes = 0
@@ -448,23 +446,23 @@ def main():
                     dupes_here = n - len(fresh)
                     seen_ids.update(it["id"] for it in items)
                     items = fresh
-                print(f"[SIMU] {rel}  ({n} fichier(s))")
+                print(f"[SIMU] {rel}  ({n} file(s))")
                 used_files = set()
                 for it in items:
                     target = unique_path(album_dir, sanitize(it.get("filename") or f"item-{it['id']}"), used_files)
                     if not args.overwrite and target.exists() and target.stat().st_size > 0:
                         already += 1
                 if already:
-                    print(f"       dont {already} déjà présent(s) localement (ignorés)")
+                    print(f"       including {already} already present locally (skipped)")
                 if dupes_here:
-                    print(f"       dont {dupes_here} doublon(s) ignoré(s) (--dedup)")
+                    print(f"       including {dupes_here} duplicate(s) skipped (--dedup)")
                 continue
 
             album_dir.mkdir(parents=True, exist_ok=True)
             if n == 0:
-                print(f"Album « {rel} » : vide, dossier créé")
+                print(f"Album '{rel}': empty, folder created")
                 continue
-            print(f"Album « {rel} » : {n} fichier(s) -> {album_dir}")
+            print(f"Album '{rel}': {n} file(s) -> {album_dir}")
             used_files = set()
             for idx, it in enumerate(items, 1):
                 if seen_ids is not None:
@@ -481,7 +479,7 @@ def main():
                     raw, headers = client.download_item(it["id"], it.get("type"))
                     filename_hdr = parse_content_disposition(headers, filename)
                     if filename_hdr and filename_hdr != filename:
-                        # Respecter le vrai nom renvoyé par le NAS, sans écraser
+                        # Honor the real name returned by the NAS, without overwriting
                         real = sanitize(filename_hdr)
                         candidate = album_dir / real
                         if candidate not in used_files and not candidate.exists():
@@ -491,20 +489,20 @@ def main():
                     done += 1
                 except (SynoError, OSError) as e:
                     failed += 1
-                    print(f"  ÉCHEC {filename} : {e}", file=sys.stderr)
+                    print(f"  FAILED {filename}: {e}", file=sys.stderr)
                 print(f"  {idx}/{n}", end="\r")
-            print(f"  terminé ({n} fichier(s))          ")
+            print(f"  done ({n} file(s))          ")
 
-        print(f"\n=== Terminé : {done} téléchargé(s), {skipped} déjà présent(s), "
-              f"{dupes} doublon(s) éliminé(s), {failed} échec(s) ===")
+        print(f"\n=== Finished: {done} downloaded, {skipped} already present, "
+              f"{dupes} duplicate(s) removed, {failed} failure(s) ===")
         if failed:
             sys.exit(1)
     finally:
         client.logout()
 
     if not args.dry_run:
-        print(f"\nPour Nextcloud : copiez le contenu de {dest} dans votre dossier Nextcloud ;")
-        print("chaque sous-dossier = un album.")
+        print(f"\nFor Nextcloud: copy the contents of {dest} into your Nextcloud folder;")
+        print("each subfolder = one album.")
 
 
 if __name__ == "__main__":
