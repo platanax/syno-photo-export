@@ -309,40 +309,106 @@ def allocate_dir(dest, rel, used):
 
 
 def walk_shared_space(client):
-    """Recursively walk the shared space.
+    """Walk the shared space (cycle-safe).
 
     Returns a list of (relative_path, items); the path is empty for files
     located at the root of the shared space.
+
+    Some DSM versions ignore folder_id in Folder.list and always return the
+    same list, which would make a naive recursive walk loop forever. A single
+    probing call detects that case; the tree is then rebuilt from the flat
+    listing via the "parent" field.
     """
     units = []
 
-    def walk(folder_id, prefix):
-        try:
-            subfolders = client.list_shared_folders(folder_id)
-        except SynoError as e:
-            print(f"  Warning, folder {prefix or 'root'} unreadable: {e}", file=sys.stderr)
-            return
-        for f in subfolders:
-            name = sanitize(f.get("name") or f"folder-{f['id']}")
-            path = f"{prefix}/{name}" if prefix else name
-            try:
-                items = client.list_folder_items(f["id"])
-            except SynoError as e:
-                print(f"  Warning, items of '{path}' unreadable: {e}", file=sys.stderr)
-                items = []
-            units.append((path, items))
-            walk(f["id"], path)
-
     try:
         root_items = client.list_folder_items(0)
-    except SynoError as e:
+    except SynoError:
         # folder_id=0 (root) is not always accepted by Item.list:
         # not blocking as long as subfolders are readable.
         print("  (no files listed at the root of the shared space)", file=sys.stderr)
         root_items = []
     if root_items:
         units.append(("", root_items))
-    walk(0, "")
+
+    folder_by_id = {}   # folder_id -> folder dict (as returned by the API)
+
+    def remember(folders):
+        for f in folders:
+            folder_by_id.setdefault(f.get("id"), f)
+
+    try:
+        root_folders = client.list_shared_folders(0)
+    except SynoError as e:
+        print(f"  Warning, shared space root unreadable: {e}", file=sys.stderr)
+        root_folders = []
+    remember(root_folders)
+
+    # Probe: list children of one root folder. If the API returns that folder
+    # among its own children, it ignores folder_id.
+    flat_mode = False
+    probe_ids = [f.get("id") for f in root_folders if f.get("id") is not None]
+    if probe_ids:
+        try:
+            probe = client.list_shared_folders(probe_ids[0])
+        except SynoError:
+            probe = []
+        remember(probe)
+        if any(f.get("id") == probe_ids[0] for f in probe):
+            flat_mode = True
+
+    paths = {}          # folder_id -> relative path
+    if flat_mode:
+        print("  Note: Folder.list ignores folder_id on this DSM; "
+              "tree rebuilt from the flat listing.", file=sys.stderr)
+
+        def path_of(fid):
+            parts = []
+            f = folder_by_id.get(fid)
+            seen = set()
+            while f is not None and f.get("id", 0) != 0 and f.get("id") not in seen:
+                seen.add(f.get("id"))
+                parts.append(sanitize(f.get("name") or f"folder-{f['id']}"))
+                pid = f.get("parent")
+                f = folder_by_id.get(pid) if isinstance(pid, int) else None
+            return "/".join(reversed(parts)) if parts else None
+
+        for fid in folder_by_id:
+            if fid is None:
+                continue
+            p = path_of(fid)
+            if p:
+                paths[fid] = p
+    else:
+        expanded = set()
+
+        def compute(fid, prefix):
+            expanded.add(fid)
+            try:
+                children = client.list_shared_folders(fid)
+            except SynoError as e:
+                print(f"  Warning, folder '{prefix or 'root'}' unreadable: {e}", file=sys.stderr)
+                return
+            remember(children)
+            for f in children:
+                cid = f.get("id")
+                if cid is None or cid == fid or cid in expanded:
+                    continue
+                name = sanitize(f.get("name") or f"folder-{cid}")
+                path = f"{prefix}/{name}" if prefix else name
+                paths[cid] = path
+                compute(cid, path)
+
+        compute(0, "")
+
+    for fid, path in sorted(paths.items(), key=lambda kv: kv[1]):
+        try:
+            items = client.list_folder_items(fid)
+        except SynoError as e:
+            print(f"  Warning, items of '{path}' unreadable: {e}", file=sys.stderr)
+            items = []
+        units.append((path, items))
+
     return units
 
 
