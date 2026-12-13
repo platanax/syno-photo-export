@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Export Synology Photos albums to local folders.
+"""Export Synology Photos albums to a local folder ON the NAS itself.
 
-- One folder per album (e.g. SynoPhoto/Holidays Corsica/IMG_1234.jpg).
+Variant of export_syno_photos.py meant to run directly on the NAS (via SSH):
+
+    ssh <user>@<nas>
+    python3 /volume2/Backup/export_syno_photos_nas.py --dry-run
+
+- Connects to localhost (DSM port 443 by default) so photos are transferred
+  locally, without going through the network.
+- One folder per album (e.g. /volume2/Backup/Holidays/IMG_1234.jpg).
 - A file present in several albums is duplicated into each album
-  (this is what preserves the album notion for a Nextcloud import).
+  (this preserves the album notion; use --dedup to avoid duplicates).
 - --dry-run: lists albums and counts files without downloading anything.
-- Resumable: files already present (non-empty) are skipped,
-  unless --overwrite is given.
+- Resumable: files already present are skipped unless --overwrite is given.
+  Empty files and saved API error messages are downloaded again.
 
-Output layout: DEST/<Album name>/<original files>
-Ready to be copied into Nextcloud (each subfolder maps to an album).
+Output layout: /volume2/Backup/<Album name>/<original files>
 
 Known limitations:
 - Password-protected (shared) albums are not supported.
@@ -20,13 +26,14 @@ Known limitations:
   only once (priority: albums > _Unfiled > _Shared space).
 
 Examples:
-    python3 export_syno_photos.py --dry-run
-    python3 export_syno_photos.py
-    python3 export_syno_photos.py --http --port 5000
+    python3 export_syno_photos_nas.py --dry-run
+    python3 export_syno_photos_nas.py
+    python3 export_syno_photos_nas.py --http --port 5000
 """
 
 import argparse
 import getpass
+import http.client
 import json
 import re
 import ssl
@@ -36,8 +43,10 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-DEFAULT_HOST = "nas.example.com"
-DEFAULT_DEST = "/Users/votre-nom/Downloads/SynoPhoto"
+# Local connection: the script runs on the NAS itself.
+DEFAULT_HOST = "localhost"
+DEFAULT_PORT = 443          # DSM HTTPS port of this NAS
+DEFAULT_DEST = "/volume2/Backup"
 SESSION = "Foto"
 PAGE_SIZE = 500
 
@@ -61,7 +70,7 @@ class SynoError(RuntimeError):
 class SynoClient:
     """Minimal client for the Synology Photos API (DSM 7, via entry.cgi)."""
 
-    def __init__(self, host, port=443, https=True, insecure=False):
+    def __init__(self, host, port=DEFAULT_PORT, https=True, insecure=False):
         scheme = "https" if https else "http"
         self.base = f"{scheme}://{host}:{port}"
         self.https = https
@@ -72,8 +81,8 @@ class SynoClient:
         self.sid = None
         self.token = None
 
-    def _request(self, params, binary=False, timeout=120):
-        headers = {"User-Agent": "syno-photos-export/1.0"}
+    def _request(self, params, dest=None, timeout=120):
+        headers = {"User-Agent": "syno-photos-export/1.0-nas"}
         if self.sid:
             headers["Cookie"] = f"id={self.sid}"
         if self.token:
@@ -84,14 +93,20 @@ class SynoClient:
         )
         try:
             with urllib.request.urlopen(req, context=self.ssl_ctx, timeout=timeout) as resp:
-                return resp.read(), dict(resp.headers)
+                if dest is None:
+                    return resp.read(), dict(resp.headers)
+                save_stream(resp, dest)
+                return None, dict(resp.headers)
         except urllib.error.HTTPError as e:
             raise SynoError(f"HTTP error {e.code} on {url}") from e
         except urllib.error.URLError as e:
             raise SynoError(
                 f"Cannot connect to {self.base} ({e.reason}). "
-                "Check the host and port, and try --http or --insecure if needed."
+                "Check the host and port, and try --http if needed."
             ) from e
+        except (OSError, http.client.HTTPException) as e:
+            # timeout, connection reset, disk full...: fail this file only
+            raise SynoError(f"Transfer error: {e}") from e
 
     def _call(self, api, method, version, extra=None, timeout=120):
         params = {
@@ -163,6 +178,8 @@ class SynoClient:
             params = dict(extra or {})
             params["offset"] = offset
             params["limit"] = PAGE_SIZE
+            if api.endswith("Browse.Item"):
+                params["additional"] = '["thumbnail"]'  # needed by the download fallbacks
             data = self._call(api, "list", version, params)
             items = data.get("list") or []
             total = data.get("total", total)
@@ -188,28 +205,38 @@ class SynoClient:
             result.append(a)
         return result
 
-    def list_items(self, album_id):
-        return list(
-            self._paged(
-                "SYNO.Foto.Browse.Item", 1, {"album_id": album_id}
-            )
-        )
+    def list_items(self, album):
+        """Items of an album. Shared albums are addressed by their passphrase."""
+        if album.get("passphrase"):
+            try:
+                return list(self._paged("SYNO.Foto.Browse.Item", 1,
+                                        {"passphrase": album["passphrase"]}))
+            except SynoError:
+                pass  # fall back to album_id (albums we own)
+        return list(self._paged("SYNO.Foto.Browse.Item", 1, {"album_id": album["id"]}))
 
     def list_all_items(self):
         """All items of the personal space (timeline), albums included."""
         return list(self._paged("SYNO.Foto.Browse.Item", 1, {}))
 
-    def list_shared_folders(self, parent_id=0):
-        """Subfolders of the shared space (Team Space)."""
+    def shared_root_id(self):
+        data = self._call_versioned("SYNO.FotoTeam.Browse.Folder", "get", [1, 2], {})
+        return data["folder"]["id"]
+
+    def list_shared_folders(self, parent_id):
+        """Subfolders of a shared space (Team Space) folder."""
         return list(
-            self._paged_versioned("SYNO.Foto.Browse.Folder", [1, 2, 3], {"folder_id": parent_id})
+            self._paged_versioned("SYNO.FotoTeam.Browse.Folder", [1, 2], {"id": parent_id})
         )
 
     def list_folder_items(self, folder_id):
         """Items of a shared-space folder."""
-        return list(
-            self._paged("SYNO.Foto.Browse.Item", 1, {"folder_id": folder_id})
+        items = list(
+            self._paged("SYNO.FotoTeam.Browse.Item", 1, {"folder_id": folder_id})
         )
+        for it in items:
+            it["_team"] = True
+        return items
 
     def _call_versioned(self, api, method, versions, extra):
         """Calls an API trying several versions (102/103/104 = unknown API/method/version)."""
@@ -242,28 +269,90 @@ class SynoClient:
 
     # --- Download ------------------------------------------------------------
 
-    def download_item(self, item_id, item_type):
-        params = {"id": item_id, "size": "original"}
-        try:
-            return self._request(
-                dict({"api": "SYNO.Foto.Download", "method": "download", "version": 1}, **params),
-                binary=True,
-                timeout=600,
-            )
-        except SynoError:
-            # Some DSM versions require v2 + download_type
-            return self._request(
-                {
-                    "api": "SYNO.Foto.Download",
-                    "method": "download",
-                    "version": 2,
-                    "id": item_id,
-                    "size": "original",
-                    "download_type": item_type or "photo",
-                },
-                binary=True,
-                timeout=600,
-            )
+    def download_item(self, item, dest, passphrase=None):
+        """Write the original file to `dest` and return the headers, or raise SynoError."""
+        team = item.get("_team") or item.get("owner_user_id") == 0
+        # Never try the other space: ids are independent, it could return another photo.
+        api = "SYNO.FotoTeam.Download" if team else "SYNO.Foto.Download"
+        ids = json.dumps([item["id"]])
+        thumb = (item.get("additional") or {}).get("thumbnail") or {}
+        variants = [
+            {"version": 1, "unit_id": ids},
+            {"version": 2, "item_id": ids, "download_type": "source"},
+        ]
+        if thumb.get("cache_key"):
+            variants.append({"version": 1, "unit_id": json.dumps([thumb.get("unit_id", item["id"])]),
+                             "cache_key": thumb["cache_key"]})
+        errors = []
+        for variant in variants:
+            for secret in ([passphrase, None] if passphrase else [None]):
+                params = {"api": api, "method": "download", **variant}
+                if secret:
+                    params["passphrase"] = secret
+                try:
+                    _, headers = self._request(params, dest=dest, timeout=600)
+                    check_download(dest)
+                    return headers
+                except SynoError as e:
+                    if str(e) not in errors:
+                        errors.append(str(e))
+        raise SynoError(
+            f"{'; '.join(errors)} [id={item['id']} type={item.get('type')} "
+            f"owner={item.get('owner_user_id')} unit={thumb.get('unit_id')} "
+            f"shared_album={'yes' if passphrase else 'no'}]"
+        )
+
+
+def api_error_code(raw):
+    """Error code if `raw` is a Synology JSON error instead of a file, else None."""
+    if len(raw) > 4096 or not raw.lstrip().startswith(b"{"):
+        return None
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return None
+    if isinstance(payload, dict) and payload.get("success") is False:
+        return (payload.get("error") or {}).get("code", "?")
+    return None
+
+
+def save_stream(resp, dest):
+    """Write the response to disk in small chunks.
+
+    Reading everything at once fails above 2 GB over HTTPS with Python 3.8
+    (OverflowError) and would need as much RAM as the file size.
+    """
+    expected = resp.headers.get("Content-Length")
+    received = 0
+    with open(dest, "wb") as out:
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+            received += len(chunk)
+    if expected is not None and received != int(expected):
+        raise SynoError(f"incomplete download ({received} of {expected} bytes)")
+
+
+def check_download(path):
+    size = path.stat().st_size
+    if size == 0:
+        raise SynoError("empty response")
+    if size <= 4096:
+        code = api_error_code(path.read_bytes())
+        if code is not None:
+            raise SynoError(f"API error code {code}")
+
+
+def is_valid_file(path):
+    """True if `path` holds a real file (not empty, not a saved API error)."""
+    if not path.is_file():
+        return False
+    size = path.stat().st_size
+    if size == 0:
+        return False
+    return size > 4096 or api_error_code(path.read_bytes()) is None
 
 
 def parse_content_disposition(headers, fallback):
@@ -288,7 +377,7 @@ def unique_path(folder, filename, used):
     base = folder / filename
     candidate = base
     n = 2
-    while candidate in used or candidate.exists():
+    while candidate in used:
         stem, suffix = base.stem, base.suffix
         candidate = folder / f"{stem} ({n}){suffix}"
         n += 1
@@ -308,119 +397,62 @@ def allocate_dir(dest, rel, used):
     return d
 
 
+def item_key(item):
+    return (bool(item.get("_team") or item.get("owner_user_id") == 0), item["id"])
+
+
 def walk_shared_space(client):
-    """Walk the shared space (cycle-safe).
-
-    Returns a list of (relative_path, items); the path is empty for files
-    located at the root of the shared space.
-
-    Some DSM versions ignore folder_id in Folder.list and always return the
-    same list, which would make a naive recursive walk loop forever. A single
-    probing call detects that case; the tree is then rebuilt from the flat
-    listing via the "parent" field.
-    """
-    units = []
-
+    """Walk the shared space; returns a list of (relative_path, items)."""
     try:
-        root_items = client.list_folder_items(0)
-    except SynoError:
-        # folder_id=0 (root) is not always accepted by Item.list:
-        # not blocking as long as subfolders are readable.
-        print("  (no files listed at the root of the shared space)", file=sys.stderr)
-        root_items = []
-    if root_items:
-        units.append(("", root_items))
-
-    folder_by_id = {}   # folder_id -> folder dict (as returned by the API)
-
-    def remember(folders):
-        for f in folders:
-            folder_by_id.setdefault(f.get("id"), f)
-
-    try:
-        root_folders = client.list_shared_folders(0)
+        root_id = client.shared_root_id()
     except SynoError as e:
-        print(f"  Warning, shared space root unreadable: {e}", file=sys.stderr)
-        root_folders = []
-    remember(root_folders)
+        print(f"  Warning, shared space unreadable: {e}", file=sys.stderr)
+        return []
 
-    # Probe: list children of one root folder. If the API returns that folder
-    # among its own children, it ignores folder_id.
-    flat_mode = False
-    probe_ids = [f.get("id") for f in root_folders if f.get("id") is not None]
-    if probe_ids:
-        try:
-            probe = client.list_shared_folders(probe_ids[0])
-        except SynoError:
-            probe = []
-        remember(probe)
-        if any(f.get("id") == probe_ids[0] for f in probe):
-            flat_mode = True
+    units = []
+    seen = set()
 
-    paths = {}          # folder_id -> relative path
-    if flat_mode:
-        print("  Note: Folder.list ignores folder_id on this DSM; "
-              "tree rebuilt from the flat listing.", file=sys.stderr)
-
-        def path_of(fid):
-            parts = []
-            f = folder_by_id.get(fid)
-            seen = set()
-            while f is not None and f.get("id", 0) != 0 and f.get("id") not in seen:
-                seen.add(f.get("id"))
-                parts.append(sanitize(f.get("name") or f"folder-{f['id']}"))
-                pid = f.get("parent")
-                f = folder_by_id.get(pid) if isinstance(pid, int) else None
-            return "/".join(reversed(parts)) if parts else None
-
-        for fid in folder_by_id:
-            if fid is None:
-                continue
-            p = path_of(fid)
-            if p:
-                paths[fid] = p
-    else:
-        expanded = set()
-
-        def compute(fid, prefix):
-            expanded.add(fid)
-            try:
-                children = client.list_shared_folders(fid)
-            except SynoError as e:
-                print(f"  Warning, folder '{prefix or 'root'}' unreadable: {e}", file=sys.stderr)
-                return
-            remember(children)
-            for f in children:
-                cid = f.get("id")
-                if cid is None or cid == fid or cid in expanded:
-                    continue
-                name = sanitize(f.get("name") or f"folder-{cid}")
-                path = f"{prefix}/{name}" if prefix else name
-                paths[cid] = path
-                compute(cid, path)
-
-        compute(0, "")
-
-    for fid, path in sorted(paths.items(), key=lambda kv: kv[1]):
+    def walk(fid, prefix):
+        seen.add(fid)
+        label = prefix or "root"
         try:
             items = client.list_folder_items(fid)
         except SynoError as e:
-            print(f"  Warning, items of '{path}' unreadable: {e}", file=sys.stderr)
+            print(f"  Warning, items of '{label}' unreadable: {e}", file=sys.stderr)
             items = []
-        units.append((path, items))
+        if items or prefix:
+            units.append((prefix, items))
+        try:
+            folders = client.list_shared_folders(fid)
+        except SynoError as e:
+            print(f"  Warning, subfolders of '{label}' unreadable: {e}", file=sys.stderr)
+            return
+        for f in folders:
+            if f.get("id") in seen:
+                continue
+            # "name" is the full path ("/2024/Summer"): keep the last part only
+            name = sanitize((f.get("name") or "").rstrip("/").split("/")[-1])
+            walk(f["id"], f"{prefix}/{name}" if prefix else name)
 
+    walk(root_id, "")
     return units
 
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Export Synology Photos albums to local folders."
+        description="Export Synology Photos albums to a local NAS folder "
+                    "(script runs ON the NAS)."
     )
-    ap.add_argument("--host", default=DEFAULT_HOST, help=f"NAS (default: {DEFAULT_HOST})")
-    ap.add_argument("--port", type=int, default=None, help="Port (default: 443 for HTTPS, 5000 for HTTP)")
+    ap.add_argument("--host", default=DEFAULT_HOST,
+                    help=f"API host (default: {DEFAULT_HOST}, keep it unless you know why)")
+    ap.add_argument("--port", type=int, default=None,
+                    help=f"Port (default: {DEFAULT_PORT} for HTTPS, 5000 for HTTP)")
     ap.add_argument("--http", action="store_true", help="Use HTTP instead of HTTPS")
-    ap.add_argument("--insecure", action="store_true", help="Ignore the TLS certificate (self-signed)")
-    ap.add_argument("--dest", default=DEFAULT_DEST, help=f"Destination folder (default: {DEFAULT_DEST})")
+    ap.add_argument("--verify-tls", action="store_true",
+                    help="Verify the TLS certificate (disabled by default: on the NAS "
+                         "itself the certificate is usually self-signed)")
+    ap.add_argument("--dest", default=DEFAULT_DEST,
+                    help=f"Destination folder (default: {DEFAULT_DEST})")
     ap.add_argument("--album", action="append", default=None, metavar="PATTERN",
                     help="Export only albums whose name contains this pattern (repeatable)")
     ap.add_argument("--with-unfiled", action="store_true",
@@ -437,15 +469,13 @@ def main():
     args = ap.parse_args()
 
     https = not args.http
-    port = args.port or (5000 if args.http else 443)
-    if https and port == 443 and args.insecure:
-        pass  # self-signed certificate is common on Synology
+    port = args.port or (5000 if args.http else DEFAULT_PORT)
 
-    print(f"NAS: {args.host}:{port} ({'HTTPS' if https else 'HTTP'})")
+    print(f"NAS API: {args.host}:{port} ({'HTTPS' if https else 'HTTP'})")
     account = input("Username: ").strip() or sys.exit("Username is required.")
     password = getpass.getpass("Password: ")
 
-    client = SynoClient(args.host, port=port, https=https, insecure=args.insecure)
+    client = SynoClient(args.host, port=port, https=https, insecure=not args.verify_tls)
     try:
         client.login(account, password)
     except SynoError as e:
@@ -465,35 +495,36 @@ def main():
         if not albums:
             sys.exit("No album found for this account.")
         if filters:
-            albums = [a for a in albums if any(f in (a.get("name") or "") for f in filters)]
+            albums = [a for a in albums if any(f in (a.get("name") or "").lower() for f in filters)]
             if not albums:
                 sys.exit(f"No album matches the patterns {filters}.")
 
         items_by_album = {}
         for album in albums:
-            items_by_album[album["id"]] = client.list_items(album["id"])
+            items_by_album[album["id"]] = client.list_items(album)
 
         # Export units: (relative path, list of items)
         units = [
-            (Path(sanitize(a.get("name") or f"album-{a['id']}")), items_by_album[a["id"]])
+            (Path(sanitize(a.get("name") or f"album-{a['id']}")), items_by_album[a["id"]],
+             a.get("passphrase"))
             for a in albums
         ]
         if args.with_unfiled:
             in_albums = {it["id"] for its in items_by_album.values() for it in its}
             timeline = client.list_all_items()
             unfiled = [it for it in timeline if it.get("id") not in in_albums]
-            units.append((Path("_Unfiled"), unfiled))
+            units.append((Path("_Unfiled"), unfiled, None))
         if args.with_shared_space:
             print("Walking the shared space…")
             n_before = len(units)
             for path, items in walk_shared_space(client):
                 rel = Path("_Shared space") / path if path else Path("_Shared space")
-                units.append((rel, items))
+                units.append((rel, items, None))
             if len(units) == n_before:
                 print("  Shared space: nothing accessible (empty space, or insufficient account privileges)",
                       file=sys.stderr)
 
-        total_files = sum(len(items) for _, items in units)
+        total_files = sum(len(items) for _, items, _ in units)
         mode = "SIMULATION (--dry-run)" if args.dry_run else "EXPORT"
         print(f"\n=== {mode}: {len(units)} folder(s), {total_files} file(s) ===\n")
 
@@ -501,22 +532,22 @@ def main():
         done = skipped = failed = dupes = 0
         seen_ids = set() if args.dedup else None
 
-        for rel, items in units:
+        for rel, items, passphrase in units:
             n = len(items)
             album_dir = allocate_dir(dest, rel, used_album_dirs)
 
             if args.dry_run:
                 already = dupes_here = 0
                 if seen_ids is not None:
-                    fresh = [it for it in items if it["id"] not in seen_ids]
+                    fresh = [it for it in items if item_key(it) not in seen_ids]
                     dupes_here = n - len(fresh)
-                    seen_ids.update(it["id"] for it in items)
+                    seen_ids.update(item_key(it) for it in items)
                     items = fresh
                 print(f"[SIMU] {rel}  ({n} file(s))")
                 used_files = set()
                 for it in items:
                     target = unique_path(album_dir, sanitize(it.get("filename") or f"item-{it['id']}"), used_files)
-                    if not args.overwrite and target.exists() and target.stat().st_size > 0:
+                    if not args.overwrite and is_valid_file(target):
                         already += 1
                 if already:
                     print(f"       including {already} already present locally (skipped)")
@@ -532,30 +563,34 @@ def main():
             used_files = set()
             for idx, it in enumerate(items, 1):
                 if seen_ids is not None:
-                    if it["id"] in seen_ids:
+                    if item_key(it) in seen_ids:
                         dupes += 1
                         continue
-                    seen_ids.add(it["id"])
                 filename = sanitize(it.get("filename") or f"item-{it['id']}")
                 target = unique_path(album_dir, filename, used_files)
-                if not args.overwrite and target.exists() and target.stat().st_size > 0:
+                zipped = target.with_name(target.name + ".zip")  # e.g. Live Photos
+                if not args.overwrite and (is_valid_file(target) or is_valid_file(zipped)):
                     skipped += 1
+                    if seen_ids is not None:
+                        seen_ids.add(item_key(it))
                     continue
+                part = target.with_name(target.name + ".part")
                 try:
-                    raw, headers = client.download_item(it["id"], it.get("type"))
-                    filename_hdr = parse_content_disposition(headers, filename)
-                    if filename_hdr and filename_hdr != filename:
-                        # Honor the real name returned by the NAS, without overwriting
-                        real = sanitize(filename_hdr)
-                        candidate = album_dir / real
-                        if candidate not in used_files and not candidate.exists():
-                            target = candidate
-                            used_files.add(candidate)
-                    target.write_bytes(raw)
+                    headers = client.download_item(it, part, passphrase)
+                    sent = parse_content_disposition(headers, filename)
+                    if sent.lower().endswith(".zip") and not filename.lower().endswith(".zip"):
+                        if target.exists() and not is_valid_file(target):
+                            target.unlink()  # broken file from an earlier run
+                        target = zipped
+                    part.replace(target)
                     done += 1
+                    if seen_ids is not None:
+                        seen_ids.add(item_key(it))
                 except (SynoError, OSError) as e:
                     failed += 1
                     print(f"  FAILED {filename}: {e}", file=sys.stderr)
+                    if part.exists():
+                        part.unlink()
                 print(f"  {idx}/{n}", end="\r")
             print(f"  done ({n} file(s))          ")
 
@@ -567,8 +602,8 @@ def main():
         client.logout()
 
     if not args.dry_run:
-        print(f"\nFor Nextcloud: copy the contents of {dest} into your Nextcloud folder;")
-        print("each subfolder = one album.")
+        print(f"\nExport available on the NAS in {dest} "
+              f"(one subfolder per album).")
 
 
 if __name__ == "__main__":
