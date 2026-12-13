@@ -206,7 +206,14 @@ class SynoClient:
         return result
 
     def list_items(self, album):
-        """Items of an album. Shared albums are addressed by their passphrase."""
+        """Items of an album, tagged with its id (needed to download them)."""
+        items = self._list_album_items(album)
+        for it in items:
+            it["_album_id"] = album["id"]
+        return items
+
+    def _list_album_items(self, album):
+        """Shared albums are addressed by their passphrase."""
         if album.get("passphrase"):
             try:
                 return list(self._paged("SYNO.Foto.Browse.Item", 1,
@@ -283,6 +290,11 @@ class SynoClient:
         if thumb.get("cache_key"):
             variants.append({"version": 1, "unit_id": json.dumps([thumb.get("unit_id", item["id"])]),
                              "cache_key": thumb["cache_key"]})
+        if item.get("_album_id"):
+            # Same request as the Synology Photos web interface: the album gives
+            # access to videos/photos added by other users.
+            variants.insert(0, {"version": 2, "item_id": ids, "album_id": item["_album_id"],
+                                "download_type": '"source"', "force_download": "true"})
         errors = []
         for variant in variants:
             for secret in ([passphrase, None] if passphrase else [None]):
